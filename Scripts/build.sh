@@ -4,8 +4,8 @@
 #   SKIP_SAFARI=1 Scripts/build.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.0.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-1}"
+VERSION="${VERSION:-1.1.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-2}"
 APP="$ROOT/build/VC Audio Guard.app"
 cd "$ROOT"
 

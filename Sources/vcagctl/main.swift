@@ -310,6 +310,184 @@ func appControl(_ args: [String]) {
     print(String(decoding: reply, as: UTF8.self))
 }
 
+// MARK: - Voice-processing interaction test
+
+/// Sends one control action to the running app and returns its JSON reply.
+func sendControl(_ action: ControlAction) -> String? {
+    let fd = BrowserBridge.connect(path: VCAGPaths.bridgeSocket.path)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    let frame = MessageProtocol.frame(object: ["type": "HOST_CONTROL", "action": action.rawValue])
+    _ = frame.withUnsafeBytes { write(fd, $0.baseAddress!, $0.count) }
+    var timeout = timeval(tv_sec: 3, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    var buffer = Data()
+    var chunk = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let n = read(fd, &chunk, chunk.count)
+        guard n > 0 else { break }
+        buffer.append(chunk, count: n)
+    }
+    guard let frames = try? MessageProtocol.extractFrames(from: &buffer), let reply = frames.first else { return nil }
+    return String(decoding: reply, as: UTF8.self)
+}
+
+/// Records every change of the default input's mute switch and level, polled every 20 ms.
+final class ControlTimeline: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last: String?
+    private let start = Date()
+    private var timer: DispatchSourceTimer?
+    let device: AudioDevice
+
+    init(device: AudioDevice) { self.device = device }
+
+    func note(_ text: String) {
+        lock.withLock { print(String(format: "  %6.2fs  %@", Date().timeIntervalSince(start), text)) }
+    }
+
+    func sample() -> String {
+        let fresh = discovery.describe(device.id, uid: device.uid)
+        var size: UInt32 = 0
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size)
+        let capturing = hardware.capturingProcesses().map { $0.bundleID ?? "pid\($0.pid)" }.sorted().joined(separator: ",")
+        return fresh.controls.map { "\($0.address.kind)=\(fmt($0.value))" }.joined(separator: " ")
+            + " | devices=\(Int(size) / MemoryLayout<AudioObjectID>.size) running=\(fresh.isRunningSomewhere) capturing=[\(capturing)]"
+    }
+
+    func begin() {
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "timeline"))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(20))
+        timer.setEventHandler { [self] in
+            let now = sample()
+            let changed = lock.withLock { () -> Bool in
+                defer { last = now }
+                return last != now
+            }
+            if changed { note("device: \(now)") }
+        }
+        timer.resume()
+        self.timer = timer
+    }
+
+    func end() { timer?.cancel() }
+}
+
+/// A voice-processing session in a separate process, as a real app would hold it.
+final class VoiceSessionProcess {
+    private let process = Process()
+    private let input = Pipe()
+
+    init?() {
+        process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        process.arguments = ["voice-session"]
+        process.standardInput = input
+        let output = Pipe()
+        process.standardOutput = output
+        do { try process.run() } catch { return nil }
+        // Wait until the child reports that its engine is running.
+        _ = output.fileHandleForReading.availableData
+    }
+
+    func stop() { try? input.fileHandleForWriting.close() }
+}
+
+/// Child side: runs a voice-processing capture until stdin closes.
+func voiceSession() {
+    guard let engine = startVoiceProcessing() else { exit(1) }
+    print("running")
+    fflush(stdout)
+    _ = FileHandle.standardInput.readDataToEndOfFile()
+    engine.stop()
+    Thread.sleep(forTimeInterval: 3) // stay alive after the session, like Siri or a browser
+    exit(0)
+}
+
+/// Opens a voice-processing capture (the path Siri, Safari/WebKit and FaceTime use).
+func startVoiceProcessing() -> AVAudioEngine? {
+    let engine = AVAudioEngine()
+    do {
+        try engine.inputNode.setVoiceProcessingEnabled(true)
+        let format = engine.inputNode.outputFormat(forBus: 0)
+        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { _, _ in }
+        try engine.start()
+        return engine
+    } catch {
+        print("  could not start voice processing: \(error)")
+        return nil
+    }
+}
+
+/// Measures the default input through a plain (non voice-processing) engine.
+func plainCaptureLevel(seconds: Double) async -> (rmsDB: Double, peakDB: Double, peak: Float, samples: Int) {
+    let engine = AVAudioEngine()
+    let meter = LevelMeter()
+    let format = engine.inputNode.outputFormat(forBus: 0)
+    engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in meter.consume(buffer) }
+    do { try engine.start() } catch { return (-.infinity, -.infinity, 0, 0) }
+    try? await Task.sleep(for: .milliseconds(400))
+    meter.reset()
+    try? await Task.sleep(for: .seconds(seconds))
+    engine.stop()
+    return meter.read()
+}
+
+/// Reproduces the interaction between the app's mute and a voice-processing session.
+/// Scenario "stale": mute → voice session starts → unmute → voice session ends.
+/// Scenario "inside": voice session starts → mute → unmute → voice session ends.
+func voiceTest(_ args: [String]) async {
+    let scenario = args.firstIndex(of: "--scenario").flatMap { args[safe: $0 + 1] } ?? "stale"
+    guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+        fail("microphone permission is required for this terminal (run capture-test once to be asked)")
+    }
+    guard sendControl(.status) != nil else { fail("VC Audio Guard is not running") }
+    let inventory = inventoryOrFail()
+    guard let device = inventory.devices.first(where: \.isDefaultInput) else { fail("no default input device") }
+    print("Voice-processing test (\(scenario)) on \(device.name). No audio is stored.")
+    let timeline = ControlTimeline(device: device)
+    timeline.begin()
+    var voice: VoiceSessionProcess?
+    var local: AVAudioEngine?
+    func open() { if inProcess { local = startVoiceProcessing() } else { voice = VoiceSessionProcess() } }
+    func step(_ label: String, wait: Double) async {
+        timeline.note("── \(label)")
+        try? await Task.sleep(for: .seconds(wait))
+    }
+    let inProcess = args.contains("--in-process")
+    if scenario == "restart" {
+        // Another app restarts its capture while muted (a device-list change makes Discord do this),
+        // then again after the unmute.
+        timeline.note("app: \(sendControl(.mute) ?? "no reply")"); await step("app muted", wait: 1)
+        var kick = VoiceSessionProcess(); await step("device list changed (helper session open)", wait: 2.5)
+        kick?.stop(); kick = nil; await step("helper session closed", wait: 2.5)
+        timeline.note("app: \(sendControl(.unmute) ?? "no reply")"); await step("app unmuted", wait: 1.5)
+        kick = VoiceSessionProcess(); await step("device list changed again", wait: 2.5)
+        kick?.stop(); kick = nil
+    } else if scenario == "inside" {
+        open(); await step("voice session started", wait: 1.5)
+        timeline.note("app: \(sendControl(.mute) ?? "no reply")"); await step("app muted", wait: 2)
+        timeline.note("app: \(sendControl(.unmute) ?? "no reply")"); await step("app unmuted", wait: 1.5)
+    } else {
+        timeline.note("app: \(sendControl(.mute) ?? "no reply")"); await step("app muted", wait: 1.5)
+        open(); await step("voice session started", wait: 2)
+        timeline.note("app: \(sendControl(.unmute) ?? "no reply")"); await step("app unmuted", wait: 1.5)
+    }
+    voice?.stop()
+    voice = nil
+    local?.stop()
+    local = nil
+    await step("voice session ended", wait: 4)
+    timeline.end()
+    let final = timeline.sample()
+    print("  final device state: \(final)")
+    print("  app: \(sendControl(.status) ?? "no reply")")
+    let level = await plainCaptureLevel(seconds: 1.5)
+    print(String(format: "  plain capture after test: rms %.1f dBFS, peak %.1f dBFS (%d samples)", level.rmsDB, level.peakDB, level.samples))
+    print(level.peak > 0 ? "  RESULT: microphone delivers signal." : "  RESULT: DIGITAL SILENCE - microphone left blocked.")
+}
+
 extension Array {
     subscript(safe index: Int) -> Element? { indices.contains(index) ? self[index] : nil }
 }
@@ -325,6 +503,12 @@ case "selftest": selftest(args)
 case "capture-test": await captureTest(args)
 case "hold": await hold(args)
 case "app": appControl(args)
+case "voice-test": await voiceTest(args)
+case "voice-session": voiceSession()
+case "level":
+    let level = await plainCaptureLevel(seconds: 1.5)
+    print(String(format: "input level: rms %.1f dBFS, peak %.1f dBFS (%d samples)%@", level.rmsDB, level.peakDB, level.samples,
+                 level.peak > 0 ? "" : " - DIGITAL SILENCE"))
 case "state-path": print(store.url.path)
 default:
     print("""
@@ -335,6 +519,8 @@ default:
            vcagctl hold [--seconds N] [--all]
            vcagctl capture-test [--seconds N] [--tone] [--no-prompt]
            vcagctl app toggle|mute|unmute|resume|status|quit
+           vcagctl voice-test [--scenario stale|inside] [--in-process]
+           vcagctl level
            vcagctl state-path
     """)
     exit(64)

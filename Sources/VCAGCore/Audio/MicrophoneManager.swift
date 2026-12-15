@@ -35,6 +35,25 @@ public actor MicrophoneManager {
     private var reapplyTimes: [Date] = []
     private var fightDetected = false
     private var subscribers: [UUID: AsyncStream<MicrophoneStatus>.Continuation] = [:]
+    private var notices: [String] = []
+
+    // Voice-processing guard. Siri, Safari/WebKit, FaceTime and other voice-processing
+    // clients create a private aggregate device when their session starts and, when it
+    // ends, write back the input mute they found at the start. A session that began while
+    // VC Audio Guard held the mute therefore puts the mute back *after* the restore, with
+    // no record left to undo it (reproduced with `vcagctl voice-test --in-process`).
+    // While such a session is alive, restored controls stay guarded; a control that snaps
+    // back to the mute target as a session device disappears is restored again.
+    private var baselineDeviceIDs: Set<AudioDeviceID>?
+    private var sessionDeviceIDs: Set<AudioDeviceID> = []
+    private var sessionEnds: [Date] = []
+    private var guarded: [String: [ControlAddress: Double]] = [:]
+    private var revertSeen: [String: Date] = [:]
+    public private(set) var staleRepairs = 0
+    /// A revert counts as a session's write-back only when a session device disappears
+    /// between `revertLead` before and `revertLag` after it (measured: 0.22 s after).
+    public static let revertLead: TimeInterval = 0.3
+    public static let revertLag: TimeInterval = 0.8
 
     /// External re-raises tolerated per window before reporting a conflict instead of fighting.
     public static let reapplyLimit = 5
@@ -114,7 +133,20 @@ public actor MicrophoneManager {
     public func unmute(origin: ChangeOrigin = .manual) -> MicrophoneStatus {
         wantsMute = false
         resetFightDetection()
-        return reconcile()
+        let status = reconcile()
+        // An explicit request to unmute also opens a mute switch someone else left closed
+        // (for example an orphaned mute from another utility). Automatic unmutes never do.
+        guard origin == .manual, status.devices.contains(where: { $0.isTargeted && $0.silence != .open }),
+              let inventory = discovery.inventory() else { return status }
+        let owned = ownedUIDs()
+        var opened: [String] = []
+        for device in targets(in: inventory, owned: owned) where !owned.contains(device.uid) {
+            if !operations.openUnowned(device).isEmpty { opened.append(device.name) }
+        }
+        if !opened.isEmpty {
+            notices.append("Opened a mute switch VC Audio Guard had not set on \(opened.joined(separator: ", ")), because you asked to unmute.")
+        }
+        return publish(inventory: discovery.inventory() ?? inventory)
     }
 
     /// Restores every owned device: on quit, and on launch for leftovers.
@@ -189,6 +221,7 @@ public actor MicrophoneManager {
         }
         syncDeviceListeners(inventory)
         let owned = ownedUIDs()
+        trackVoiceSessions(owned: owned)
 
         if wantsMute {
             // Only devices with a writable control still open need a write.
@@ -209,11 +242,89 @@ public actor MicrophoneManager {
         } else {
             // Restore everything owned that is present; absent devices wait for reconnect.
             for uid in owned {
-                lastRestore[uid] = operations.restore(uid: uid, device: inventory.device(uid: uid)).outcome
+                let result = operations.restore(uid: uid, device: inventory.device(uid: uid))
+                lastRestore[uid] = result.outcome
+                if !sessionDeviceIDs.isEmpty && !result.restored.isEmpty {
+                    guarded[uid, default: [:]].merge(result.restored) { _, new in new }
+                }
             }
             lastMute.removeAll()
+            repairVoiceSessionReverts(inventory: discovery.inventory() ?? inventory)
         }
         return publish(inventory: discovery.inventory() ?? inventory)
+    }
+
+    // MARK: Voice-processing guard
+
+    private func trackVoiceSessions(owned: Set<String>, now: Date = Date()) {
+        guard let ids = hardware.deviceIDs().map(Set.init) else { return }
+        // The baseline is taken when a mute is first wanted, before any session can appear.
+        if !wantsMute && owned.isEmpty {
+            baselineDeviceIDs = nil
+        } else {
+            let baseline = baselineDeviceIDs ?? ids
+            baselineDeviceIDs = baseline
+            sessionDeviceIDs.formUnion(ids.subtracting(baseline))
+        }
+        let ended = sessionDeviceIDs.subtracting(ids)
+        if !ended.isEmpty {
+            sessionDeviceIDs.subtract(ended)
+            sessionEnds.append(now)
+        }
+        sessionEnds.removeAll { now.timeIntervalSince($0) > 10 }
+        // Nothing can write back once every session that saw the mute has ended.
+        if sessionDeviceIDs.isEmpty && sessionEnds.isEmpty && revertSeen.isEmpty { guarded.removeAll() }
+    }
+
+    private func repairVoiceSessionReverts(inventory: DeviceDiscovery.Inventory, now: Date = Date()) {
+        let owned = ownedUIDs()
+        for (uid, controls) in guarded {
+            guard !owned.contains(uid), let device = inventory.device(uid: uid) else { continue }
+            let reverted = controls.filter { address, original in
+                guard let value = device.control(address)?.value else { return false }
+                return MuteOperations.matches(value, address.kind.muteTarget, kind: address.kind)
+                    && !MuteOperations.matches(original, address.kind.muteTarget, kind: address.kind)
+            }
+            guard !reverted.isEmpty else {
+                revertSeen[uid] = nil
+                continue
+            }
+            let seen = revertSeen[uid] ?? now
+            revertSeen[uid] = seen
+            let correlated = sessionEnds.contains { end in
+                end.timeIntervalSince(seen) >= -Self.revertLead && end.timeIntervalSince(seen) <= Self.revertLag
+            }
+            if correlated {
+                // Gains first, switch last, as in a normal restore.
+                let order = reverted.sorted { ($0.key.kind == .muteSwitch ? 1 : 0, $0.key) < ($1.key.kind == .muteSwitch ? 1 : 0, $1.key) }
+                var failed: [ControlAddress] = []
+                for (address, original) in order {
+                    let status = hardware.write(original, to: address, on: device.id)
+                    let back = hardware.read(address, on: device.id)
+                    if status != noErr || !(back.map { MuteOperations.matches($0, original, kind: address.kind) } ?? false) {
+                        failed.append(address)
+                    }
+                }
+                revertSeen[uid] = nil
+                staleRepairs += 1
+                if failed.isEmpty {
+                    notices.append("Another app's voice session put back an old mute on \(device.name); VC Audio Guard restored it.")
+                } else {
+                    warnings.append("\(device.name) was re-muted by another app's voice session and could not be restored (\(failed.map(\.description).joined(separator: ", "))).")
+                }
+            } else if now.timeIntervalSince(seen) > Self.revertLag {
+                // Not a session write-back: someone muted the device on purpose. Respect it.
+                guarded[uid] = nil
+                revertSeen[uid] = nil
+            } else {
+                // Wait for a session device to disappear, then decide.
+                let delay = Self.revertLag + 0.05
+                Task {
+                    try? await Task.sleep(for: .seconds(delay))
+                    self.reconcile(fromListener: true)
+                }
+            }
+        }
     }
 
     private func allowReapply() -> Bool {
@@ -282,6 +393,7 @@ public actor MicrophoneManager {
         if !inventory.unresolved.isEmpty {
             next.warnings.append("\(inventory.unresolved.count) input device(s) could not be identified and are not controlled.")
         }
+        next.notices = notices
         next.state = Self.aggregate(next.devices.filter(\.isTargeted), wantsMute: wantsMute, fight: fightDetected)
         return commit(next)
     }
@@ -289,6 +401,7 @@ public actor MicrophoneManager {
     private func commit(_ next: MicrophoneStatus) -> MicrophoneStatus {
         status = next
         warnings.removeAll()
+        notices.removeAll()
         for continuation in subscribers.values { continuation.yield(next) }
         return next
     }

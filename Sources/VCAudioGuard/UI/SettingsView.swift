@@ -2,19 +2,6 @@ import AppKit
 import SwiftUI
 import VCAGCore
 
-struct SettingsView: View {
-    var body: some View {
-        TabView {
-            GeneralSettingsView().tabItem { Label("General", systemImage: "gearshape") }
-            MicrophoneSettingsView().tabItem { Label("Microphone", systemImage: "mic") }
-            AutomationSettingsView().tabItem { Label("Automation", systemImage: "wand.and.stars") }
-            BrowserSettingsView().tabItem { Label("Browser", systemImage: "globe") }
-            AdvancedSettingsView().tabItem { Label("Advanced", systemImage: "wrench.and.screwdriver") }
-        }
-        .scenePadding()
-    }
-}
-
 struct GeneralSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var recording = false
@@ -26,9 +13,16 @@ struct GeneralSettingsView: View {
             Section {
                 Toggle("Launch at login", isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
                 Toggle("Start automation automatically", isOn: $model.settings.startAutomationAutomatically)
-                Toggle("Show status text next to the menu-bar icon", isOn: $model.settings.showStatusText)
             }
-            Section("Global shortcut") {
+            Section {
+                Toggle("Show status text next to the icon", isOn: $model.settings.showStatusText)
+            } header: {
+                Text("Menu-Bar Icon")
+            } footer: {
+                Text("Click the icon to mute or unmute. Right-click or Control-click it for status, media, microphone selection and settings. Green is live, red is muted and verified, yellow needs attention, grey means no microphone.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section("Global Shortcut") {
                 LabeledContent("Toggle microphone") {
                     HStack {
                         Button(recording ? "Press keys…" : (model.settings.hotKey?.display ?? "None")) { startRecording() }
@@ -86,7 +80,7 @@ struct MicrophoneSettingsView: View {
     var body: some View {
         @Bindable var model = model
         Form {
-            Section("Which microphones") {
+            Section("Which Microphones") {
                 Picker("Mute", selection: Binding(get: { mode }, set: { setMode($0) })) {
                     ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
                 }
@@ -102,7 +96,7 @@ struct MicrophoneSettingsView: View {
                 Text("Apps like Discord normally use the default input. Choose “All” if an app records from a specific microphone.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section("Mute method") {
+            Section("Mute Method") {
                 Picker("Method", selection: $model.settings.mutePolicy) {
                     Text("Mute switch + input level 0 (recommended)").tag(MutePolicy.switchAndLevel)
                     Text("Mute switch only, leave input level untouched").tag(MutePolicy.switchOnly)
@@ -110,7 +104,6 @@ struct MicrophoneSettingsView: View {
                 .pickerStyle(.radioGroup)
                 Text("Original switch states and input levels are always restored when unmuting. Microphones you muted yourself are never unmuted.")
                     .font(.caption).foregroundStyle(.secondary)
-                Toggle("Show mute verification in the menu", isOn: $model.settings.showVerification)
             }
             Section("Devices") {
                 if model.inventory.isEmpty { Text("No input devices").foregroundStyle(.secondary) }
@@ -206,7 +199,7 @@ struct AutomationSettingsView: View {
                 Text("Short pauses (buffering, skipping) shorter than the unmute delay don't unmute you.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section("Manual override") {
+            Section("Manual Override") {
                 Picker("A manual mute or unmute lasts", selection: Binding(
                     get: { Self.overrideChoices.firstIndex { $0.1 == model.settings.automation.overrideDuration } ?? 2 },
                     set: { model.settings.automation.overrideDuration = Self.overrideChoices[$0].1 })) {

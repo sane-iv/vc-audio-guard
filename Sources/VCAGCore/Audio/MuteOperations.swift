@@ -35,6 +35,8 @@ public struct MuteOperations: Sendable {
         /// Controls whose later external value was kept instead of the snapshot.
         public let keptExternal: [ControlAddress]
         public let device: AudioDevice?
+        /// Controls written back in this call, with the value restored.
+        public var restored: [ControlAddress: Double] = [:]
     }
 
     // MARK: Mute
@@ -162,6 +164,7 @@ public struct MuteOperations: Sendable {
 
         var outstanding: [String: Double] = [:]
         var keptExternal: [ControlAddress] = []
+        var restored: [ControlAddress: Double] = [:]
         // Gains first, mute switch last.
         for (address, original) in record.controls.sorted(by: { $0.key < $1.key }) {
             guard hardware.hasControl(address, on: device.id) else {
@@ -182,6 +185,8 @@ public struct MuteOperations: Sendable {
             let back = hardware.read(address, on: device.id)
             if status != noErr || !(back.map { Self.matches($0, original, kind: address.kind) } ?? false) {
                 outstanding[address.key] = original
+            } else {
+                restored[address] = original
             }
         }
 
@@ -200,7 +205,24 @@ public struct MuteOperations: Sendable {
         let after = discovery.describe(device.id, uid: uid, isDefault: device.isDefaultInput)
         let outcome: DeviceRestoreOutcome = outstanding.isEmpty
             ? .restored : .partial(outstanding: outstanding.keys.sorted())
-        return RestoreResult(outcome: outcome, keptExternal: keptExternal, device: after)
+        return RestoreResult(outcome: outcome, keptExternal: keptExternal, device: after, restored: restored)
+    }
+
+    /// Clears controls that silence a device although VC Audio Guard holds no record for
+    /// them. Only for an explicit user request to unmute: the switch is opened; a gain at 0
+    /// is left alone because its intended level is unknown. Returns the controls opened.
+    public func openUnowned(_ snapshot: AudioDevice) -> [ControlAddress] {
+        guard (try? store.load()[snapshot.uid]) == nil else { return [] }
+        let device = discovery.describe(snapshot.id, uid: snapshot.uid, isDefault: snapshot.isDefaultInput)
+        var opened: [ControlAddress] = []
+        for control in device.controls where control.address.kind == .muteSwitch && control.writable == true {
+            guard let value = control.value, value >= 0.5 else { continue }
+            if hardware.write(0, to: control.address, on: device.id) == noErr,
+               let back = hardware.read(control.address, on: device.id), back < 0.5 {
+                opened.append(control.address)
+            }
+        }
+        return opened
     }
 
     /// Value comparison tolerant of driver quantisation for gains; exact for switches.

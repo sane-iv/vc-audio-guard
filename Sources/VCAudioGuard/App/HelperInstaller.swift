@@ -220,6 +220,37 @@ enum HelperInstaller {
         return installed
     }
 
+    /// Removes VC Audio Guard's native messaging manifests (only files with our host name).
+    static func uninstallNativeMessaging(log: EventLog) -> Int {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        var removed = 0
+        for target in browserTargets {
+            let file = support.appendingPathComponent(target.manifestDirectory, isDirectory: true)
+                .appendingPathComponent("\(VCAGPaths.nativeHostName).json")
+            if (try? FileManager.default.removeItem(at: file)) != nil { removed += 1 }
+        }
+        log.log(.browser, "Removed \(removed) native messaging manifest(s)")
+        return removed
+    }
+
+    /// `VCAudioGuard --uninstall-helpers`: used by the uninstaller in the DMG. Restores anything
+    /// still owed, then removes the watchdog, native messaging manifests and extension copies.
+    /// Settings and logs are left for the uninstaller to remove only if the user agrees.
+    static func uninstallAll() -> Int32 {
+        let log = EventLog()
+        let hardware = CoreAudioController()
+        let store = FileMuteStateStore()
+        let pass = RecoveryManager(operations: MuteOperations(hardware: hardware, store: store), log: log)
+            .restoreOrphans(isAlive: { _ in false })
+        print("Microphone: restored \(pass.restored.count) device(s)\(pass.pending.isEmpty ? "" : ", \(pass.pending.count) disconnected device(s) still owed")")
+        uninstallWatchdog(log: log)
+        print("Watchdog: removed")
+        print("Browser support: removed \(uninstallNativeMessaging(log: log)) native messaging manifest(s)")
+        try? FileManager.default.removeItem(at: installedExtensions)
+        print("Extension copies: removed")
+        return pass.pending.isEmpty ? 0 : 2
+    }
+
     /// Copies the bundled extensions to a stable folder for "Load unpacked".
     static func installExtensionCopies(log: EventLog) {
         guard let source = bundledExtensions, FileManager.default.fileExists(atPath: source.path) else { return }

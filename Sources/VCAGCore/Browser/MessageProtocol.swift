@@ -75,6 +75,9 @@ public enum InboundMessage: Equatable, Sendable {
 
 public enum ControlAction: String, Sendable, CaseIterable {
     case toggle, mute, unmute, resume, status, quit
+    /// App-level checks: `click` runs the status item's left-click action,
+    /// `menu` reports the titles of its right-click menu.
+    case click, menu
 }
 
 public enum OutboundCommand: String, Codable, Sendable {

@@ -214,9 +214,11 @@ public final class BrowserBridge: @unchecked Sendable {
             let fd = client.fd
             handler(.control(action, reply: { [weak self] object in
                 guard let self else { return }
+                // Encode before hopping queues: the dictionary itself is not Sendable.
+                let frame = MessageProtocol.frame(object: object)
                 self.queue.async {
                     guard let client = self.clients[fd] else { return }
-                    self.write(MessageProtocol.frame(object: object), to: client)
+                    self.write(frame, to: client)
                     self.closeClient(client, notify: false)
                 }
             }))

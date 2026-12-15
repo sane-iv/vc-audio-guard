@@ -19,11 +19,20 @@ final class AppModel {
     private(set) var launchAtLogin = SMAppService.mainApp.status == .enabled
     private(set) var inventory: [AudioDevice] = []
     private(set) var started = false
+    /// The pane the main window shows.
+    var pane: Pane = .overview
+    /// Opens the main window on a pane; set by the app delegate.
+    @ObservationIgnored var showWindow: ((Pane) -> Void)?
+    /// True on the very first launch of the app on this Mac.
+    let isFirstLaunch: Bool
+    var isBundled: Bool { Bundle.main.bundleURL.pathExtension == "app" }
 
     @ObservationIgnored private var hotKey: HotKey?
     @ObservationIgnored private var lastNotified: MicrophoneState?
 
     init() {
+        isFirstLaunch = !UserDefaults.standard.bool(forKey: "hasLaunched")
+        UserDefaults.standard.set(true, forKey: "hasLaunched")
         let settings = AppSettings.load()
         self.settings = settings
         let mic = MicrophoneManager(selection: settings.selection)
@@ -48,7 +57,7 @@ final class AppModel {
         await engine.start()
         hotKey = HotKey { [weak self] in self?.engine.toggleMicrophone() }
         hotKeyConflict = !(hotKey?.register(settings.hotKey) ?? true)
-        if Bundle.main.bundleURL.pathExtension == "app" {
+        if isBundled {
             watchdog = HelperInstaller.installWatchdog(log: log)
             configuredBrowsers = HelperInstaller.installNativeMessaging(log: log)
             HelperInstaller.installExtensionCopies(log: log)
@@ -103,6 +112,37 @@ final class AppModel {
     }
 
     func refreshWatchdogStatus() { watchdog = HelperInstaller.watchdogStatus() }
+
+    private(set) var staleRepairs = 0
+    func refreshRepairs() async { staleRepairs = await engine.mic.staleRepairs }
+
+    var versionString: String {
+        let info = Bundle.main.infoDictionary
+        return "\(info?["CFBundleShortVersionString"] as? String ?? "dev") (\(info?["CFBundleVersion"] as? String ?? "0"))"
+    }
+
+    /// A plain-text report for troubleshooting. Contains no audio and no browsing history
+    /// beyond the host names currently playing.
+    func copyDiagnosticReport() {
+        let status = engine.microphone
+        var lines = ["VC Audio Guard \(versionString)",
+                     "macOS \(ProcessInfo.processInfo.operatingSystemVersionString)",
+                     "State: \(status.state)  wantsMute: \(status.wantsMute)  selection: \(settings.selection)  policy: \(settings.mutePolicy)",
+                     "Automation: \(engine.machine.config.enabled ? "on" : "paused")  override: \(engine.machine.override.map { $0 ? "muted" : "unmuted" } ?? "none")",
+                     "Watchdog: \(watchdog.label)  browsers configured: \(configuredBrowsers.map(\.displayName).joined(separator: ", "))",
+                     "Connected browsers: \(Set(engine.sessions.values.map(\.browser.displayName)).sorted().joined(separator: ", "))",
+                     "Playing sources: \(engine.activeSources.count)", "", "Devices:"]
+        for device in inventory {
+            lines.append("- \(device.name) [\(device.transport.rawValue)] default=\(device.isDefaultInput) capability=\(device.capability.rawValue) silence=\(device.silence)")
+            for control in device.controls {
+                lines.append("    \(control.address.description) = \(control.value.map { String(format: "%.4g", $0) } ?? "?") \(control.writable == true ? "RW" : "RO")")
+            }
+        }
+        lines += status.warnings.map { "Warning: \($0)" }
+        lines += ["", "Recent events:"] + log.recent.suffix(40).map { "\($0.date.formatted(date: .omitted, time: .standard)) [\($0.category.rawValue)] \($0.message)" }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+    }
 
     func refreshInventory() async {
         inventory = await engine.mic.inventory()?.devices ?? []
@@ -162,12 +202,21 @@ extension MicrophoneState {
 
     var title: String {
         switch self {
-        case .active: "Microphone live"
-        case .muted: "Microphone muted"
-        case .partiallyMuted: "Partially muted"
-        case .unsupported: "Can't mute this microphone"
-        case .unavailable: "No microphone"
-        case .error: "Mute failed"
+        case .active: "Microphone Live"
+        case .muted: "Microphone Muted"
+        case .partiallyMuted: "Partially Muted"
+        case .unsupported: "Can’t Mute This Microphone"
+        case .unavailable: "No Microphone"
+        case .error: "Mute Failed"
+        }
+    }
+
+    var shortText: String {
+        switch tone {
+        case .live: "Live"
+        case .muted: "Muted"
+        case .warning: "Check Mic"
+        case .unavailable: "No Mic"
         }
     }
 
