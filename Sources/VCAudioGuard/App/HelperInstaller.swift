@@ -74,23 +74,36 @@ enum HelperInstaller {
     /// plist when SMAppService refuses (e.g. an unusual install location).
     @discardableResult
     static func installWatchdog(log: EventLog) -> WatchdogStatus {
-        // launchd resolves the agent inside the bundle that registered it. If the app moved
-        // (e.g. installed from the DMG), register again from the new location.
-        let path = Bundle.main.bundleURL.path
-        let key = "watchdogRegisteredPath"
-        if watchdogService.status == .enabled, UserDefaults.standard.string(forKey: key) != path {
+        // launchd resolves the agent inside the bundle that registered it and pins the
+        // binary's code signature at registration. If the app moved or was updated in place
+        // (a new ad-hoc signature), the old registration can no longer spawn (EX_CONFIG), so
+        // register again whenever the identity of this build differs.
+        let identity = watchdogIdentity
+        let key = "watchdogRegisteredIdentity"
+        if watchdogService.status == .enabled, UserDefaults.standard.string(forKey: key) != identity {
             try? watchdogService.unregister()
-            log.log(.recovery, "App location changed; re-registering the watchdog")
+            log.log(.recovery, "App moved or updated; re-registering the watchdog")
         }
         do {
             if watchdogService.status != .enabled { try watchdogService.register() }
-            UserDefaults.standard.set(path, forKey: key)
+            UserDefaults.standard.set(identity, forKey: key)
             log.log(.recovery, "Watchdog registered with launchd (SMAppService)")
             return watchdogStatus()
         } catch {
             log.log(.recovery, "SMAppService could not register the watchdog (\(error.localizedDescription)); using a user LaunchAgent")
             return installLegacyAgent(log: log)
         }
+    }
+
+    /// Location + build + watchdog binary size and date: changes with every move or update.
+    static var watchdogIdentity: String {
+        let bundle = Bundle.main.bundleURL
+        let binary = bundle.appendingPathComponent("Contents/MacOS/VCAGWatchdog")
+        let attributes = try? FileManager.default.attributesOfItem(atPath: binary.path)
+        let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0
+        let date = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
+        return "\(bundle.path)|\(build)|\(size)|\(Int(date))"
     }
 
     static func uninstallWatchdog(log: EventLog) {
@@ -218,6 +231,37 @@ enum HelperInstaller {
         }
         log.log(.browser, "Native messaging configured for: \(installed.map(\.displayName).joined(separator: ", "))")
         return installed
+    }
+
+    /// Removes VC Audio Guard's native messaging manifests (only files with our host name).
+    static func uninstallNativeMessaging(log: EventLog) -> Int {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        var removed = 0
+        for target in browserTargets {
+            let file = support.appendingPathComponent(target.manifestDirectory, isDirectory: true)
+                .appendingPathComponent("\(VCAGPaths.nativeHostName).json")
+            if (try? FileManager.default.removeItem(at: file)) != nil { removed += 1 }
+        }
+        log.log(.browser, "Removed \(removed) native messaging manifest(s)")
+        return removed
+    }
+
+    /// `VCAudioGuard --uninstall-helpers`: used by the uninstaller in the DMG. Restores anything
+    /// still owed, then removes the watchdog, native messaging manifests and extension copies.
+    /// Settings and logs are left for the uninstaller to remove only if the user agrees.
+    static func uninstallAll() -> Int32 {
+        let log = EventLog()
+        let hardware = CoreAudioController()
+        let store = FileMuteStateStore()
+        let pass = RecoveryManager(operations: MuteOperations(hardware: hardware, store: store), log: log)
+            .restoreOrphans(isAlive: { _ in false })
+        print("Microphone: restored \(pass.restored.count) device(s)\(pass.pending.isEmpty ? "" : ", \(pass.pending.count) disconnected device(s) still owed")")
+        uninstallWatchdog(log: log)
+        print("Watchdog: removed")
+        print("Browser support: removed \(uninstallNativeMessaging(log: log)) native messaging manifest(s)")
+        try? FileManager.default.removeItem(at: installedExtensions)
+        print("Extension copies: removed")
+        return pass.pending.isEmpty ? 0 : 2
     }
 
     /// Copies the bundled extensions to a stable folder for "Load unpacked".

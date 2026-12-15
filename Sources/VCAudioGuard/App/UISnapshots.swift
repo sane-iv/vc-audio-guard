@@ -3,8 +3,9 @@ import AppKit
 import SwiftUI
 import VCAGCore
 
-/// Debug-only: `VCAudioGuard --render-ui <dir>` renders the menu popup in several states
-/// (light and dark) to PNG files for design review, then exits.
+/// Debug-only: `VCAudioGuard --render-ui <dir>` renders the main window in several states and
+/// every pane (light and dark), plus the menu-bar icons, to PNG files, then exits. The views are
+/// the app's real SwiftUI views hosted in AppKit; only the microphone and browser state is staged.
 @MainActor
 enum UISnapshots {
     static func runIfRequested() {
@@ -21,60 +22,70 @@ enum UISnapshots {
         }
         func status(_ state: MicrophoneState, wants: Bool, _ devices: [DeviceStatus]) -> MicrophoneStatus {
             MicrophoneStatus(state: state, wantsMute: wants, selection: .defaultInput, devices: devices,
-                             defaultInputName: "MacBook Pro Microphone", pendingReconnectUIDs: [], warnings: [], updatedAt: Date())
+                             defaultInputName: devices.first?.name, pendingReconnectUIDs: [], warnings: [], updatedAt: Date())
         }
         func source(_ tab: Int, _ host: String, _ browser: BrowserKind) -> MediaSource {
-            MediaSource(key: MediaSourceKey(session: "s", tabId: tab, frameId: 0, mediaId: "e1"), browser: browser, host: host,
+            MediaSource(key: MediaSourceKey(session: "s", tabId: tab, frameId: 0, mediaId: "e\(tab)"), browser: browser, host: host,
                         muted: false, tabActive: true, lastSeen: Date())
         }
-        let session = BrowserSession(id: "s", browser: .brave, connectedAt: Date(), lastMessage: Date())
-        let scenarios: [(String, MicrophoneStatus, [MediaSource], Bool?)] = [
-            ("1-live", status(.active, wants: false, [device(.open)]), [], nil),
-            ("2-muted-media", status(.muted, wants: true, [device(.closed)]),
+        let sessions = [BrowserSession(id: "s", browser: .brave, connectedAt: Date(), lastMessage: Date()),
+                        BrowserSession(id: "t", browser: .chrome, connectedAt: Date(), lastMessage: Date())]
+        let scenarios: [(String, Pane, MicrophoneStatus, [MediaSource], Bool?)] = [
+            ("overview-live", .overview, status(.active, wants: false, [device(.open)]), [], nil),
+            ("overview-muted", .overview, status(.muted, wants: true, [device(.closed)]),
              [source(1, "youtube.com", .brave), source(2, "netflix.com", .chrome)], nil),
-            ("3-manual-unmute", status(.active, wants: false, [device(.open)]), [], false),
-            ("4-warning", status(.partiallyMuted("AirPods Pro: no mute switch, level 0 may not fully silence"), wants: true,
-                                 [device(.levelOnly, capability: .gainOnly, name: "AirPods Pro")]), [source(1, "youtube.com", .safari)], nil),
-            ("5-no-mic", status(.unavailable, wants: false, []), [], nil),
+            ("overview-manual-unmute", .overview, status(.active, wants: false, [device(.open)]), [], false),
+            ("overview-warning", .overview, status(.partiallyMuted("AirPods Pro: no mute switch, level 0 may not fully silence"), wants: true,
+                                                    [device(.levelOnly, capability: .gainOnly, name: "AirPods Pro")]),
+             [source(1, "youtube.com", .safari)], nil),
+            ("overview-no-mic", .overview, status(.unavailable, wants: false, []), [], nil),
+            ("general", .general, status(.active, wants: false, [device(.open)]), [], nil),
+            ("microphone", .microphone, status(.active, wants: false, [device(.open)]), [], nil),
+            ("automation", .automation, status(.active, wants: false, [device(.open)]), [], nil),
+            ("browsers", .browsers, status(.active, wants: false, [device(.open)]), [], nil),
+            ("diagnostics", .diagnostics, status(.active, wants: false, [device(.open)]), [], nil),
         ]
-        for (name, mic, sources, override) in scenarios {
+        for (name, pane, mic, sources, override) in scenarios {
             for dark in [false, true] {
                 let model = AppModel()
-                model.engine.setPreviewState(microphone: mic, sources: sources, sessions: [session], manualOverride: override)
-                let view = MenuBarView().environment(model)
-                    .background(Color(nsColor: .windowBackgroundColor))
-                let host = NSHostingView(rootView: view)
-                host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-                let size = host.fittingSize
-                host.frame = NSRect(origin: .zero, size: size)
-                let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-                window.contentView = host
-                window.appearance = host.appearance
-                host.layoutSubtreeIfNeeded()
-                RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-                guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { continue }
-                host.cacheDisplay(in: host.bounds, to: rep)
-                let file = directory.appendingPathComponent("\(name)-\(dark ? "dark" : "light").png")
-                try? rep.representation(using: .png, properties: [:])?.write(to: file)
+                model.pane = pane
+                model.engine.setPreviewState(microphone: mic, sources: sources, sessions: sources.isEmpty && pane == .overview && name != "overview-live" ? [] : sessions,
+                                             manualOverride: override)
+                render(MainView().environment(model), size: NSSize(width: 760, height: 560), dark: dark,
+                       to: directory.appendingPathComponent("\(name)-\(dark ? "dark" : "light").png"), settle: 0.6)
             }
         }
+        // Menu-bar icons, on light and dark menu-bar backgrounds.
         for dark in [false, true] {
-            let model = AppModel()
-            let host = NSHostingView(rootView: SettingsView().environment(model).frame(width: 640, height: 560))
-            host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            host.frame = NSRect(x: 0, y: 0, width: 640, height: 560)
-            let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
-            window.contentView = host
-            window.appearance = host.appearance
-            host.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
-            if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
-                host.cacheDisplay(in: host.bounds, to: rep)
-                try? rep.representation(using: .png, properties: [:])?.write(to: directory.appendingPathComponent("settings-\(dark ? "dark" : "light").png"))
+            let tones: [MicrophoneState.Tone] = [.live, .muted, .warning, .unavailable]
+            let strip = HStack(spacing: 18) {
+                ForEach(tones, id: \.self) { tone in
+                    Image(nsImage: StatusItemController.icon(for: tone, pointSize: 28))
+                }
             }
+            .padding(14)
+            .background(Color(nsColor: dark ? NSColor(white: 0.16, alpha: 1) : NSColor(white: 0.93, alpha: 1)))
+            render(strip, size: nil, dark: dark, to: directory.appendingPathComponent("menubar-icons-\(dark ? "dark" : "light").png"), settle: 0.1)
         }
         print("rendered to \(directory.path)")
         exit(0)
+    }
+
+    private static func render(_ view: some View, size: NSSize?, dark: Bool, to file: URL, settle: TimeInterval) {
+        let host = NSHostingView(rootView: view)
+        host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let frame = NSRect(origin: .zero, size: size ?? host.fittingSize)
+        host.frame = frame
+        let window = NSWindow(contentRect: frame, styleMask: size == nil ? [.borderless] : [.titled, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.titlebarAppearsTransparent = true
+        window.contentView = host
+        window.appearance = host.appearance
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(settle))
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: file)
     }
 }
 #endif

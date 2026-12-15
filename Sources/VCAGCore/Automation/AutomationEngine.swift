@@ -27,6 +27,8 @@ public final class AutomationEngine {
     public private(set) var microphone = MicrophoneStatus.initial
     public private(set) var bridgeError: String?
     public private(set) var lastManualAction: Date?
+    /// Recent one-off events worth showing (newest last), e.g. a repaired stale mute.
+    public private(set) var notices: [(date: Date, text: String)] = []
 
     @ObservationIgnored public let mic: MicrophoneManager
     @ObservationIgnored public let log: EventLog
@@ -40,6 +42,8 @@ public final class AutomationEngine {
     @ObservationIgnored private var shuttingDown = false
     @ObservationIgnored public var onMicrophoneProblem: (@MainActor (MicrophoneState) -> Void)?
     @ObservationIgnored public var onQuitRequested: (@MainActor () -> Void)?
+    /// Handles control actions that belong to the app's UI (`click`, `menu`); returns extra reply fields.
+    @ObservationIgnored public var onAppControl: (@MainActor (ControlAction) -> [String: Any])?
     /// Called after each microphone command the automation issues.
     @ObservationIgnored public var onMicrophoneCommand: (@MainActor (_ muted: Bool, _ origin: ChangeOrigin) -> Void)?
     /// Periodic safety re-check of the device state while a mute is held.
@@ -115,8 +119,18 @@ public final class AutomationEngine {
 
     // MARK: User actions
 
+    /// The direct toggle (menu-bar click, hotkey). Anything other than a fully live microphone
+    /// toggles towards live: a held mute, a partial mute, or a mute someone else left behind.
     public func toggleMicrophone() {
-        if microphone.wantsMute || microphone.state == .muted { manualUnmute() } else { manualMute() }
+        if toggleWouldUnmute { manualUnmute() } else { manualMute() }
+    }
+
+    public var toggleWouldUnmute: Bool {
+        if microphone.wantsMute { return true }
+        switch microphone.state {
+        case .active, .unavailable: return false
+        default: return true
+        }
     }
 
     public func manualMute() {
@@ -186,17 +200,28 @@ public final class AutomationEngine {
         case .rejected(let reason):
             log.log(.browser, "Rejected browser message: \(reason)")
         case .control(let action, let reply):
+            var extra: [String: Any] = [:]
             switch action {
             case .toggle: toggleMicrophone()
             case .mute: manualMute()
             case .unmute: manualUnmute()
             case .resume: resumeAutomation()
             case .status: break
+            case .click, .menu: extra = onAppControl?(action) ?? ["error": "no UI"]
             case .quit: DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { MainActor.assumeIsolated { self.onQuitRequested?() } }
             }
-            reply(["state": String(describing: microphone.state), "wantsMute": microphone.wantsMute,
-                   "playing": activeSources.count, "automation": machine.config.enabled,
-                   "override": machine.override.map { $0 ? "muted" : "unmuted" } ?? "none"])
+            // Reply with the state *after* the action has run, re-read from the devices.
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(20))
+                await self?.effectChain?.value
+                guard let self else { return }
+                var fields: [String: Any] = ["state": String(describing: self.microphone.state), "wantsMute": self.microphone.wantsMute,
+                                             "playing": self.activeSources.count, "automation": self.machine.config.enabled,
+                                             "override": self.machine.override.map { $0 ? "muted" : "unmuted" } ?? "none",
+                                             "devices": self.microphone.devices.filter(\.isTargeted).map { "\($0.name)=\($0.silence)" }]
+                fields.merge(extra) { _, new in new }
+                reply(fields)
+            }
         }
     }
 
@@ -281,6 +306,11 @@ public final class AutomationEngine {
     private func microphoneChanged(_ status: MicrophoneStatus) {
         let previous = microphone.state
         microphone = status
+        for notice in status.notices {
+            log.log(.microphone, notice)
+            notices.append((Date(), notice))
+        }
+        if notices.count > 5 { notices.removeFirst(notices.count - 5) }
         guard status.state != previous else { return }
         log.log(.microphone, "Microphone: \(status.state)")
         switch status.state {

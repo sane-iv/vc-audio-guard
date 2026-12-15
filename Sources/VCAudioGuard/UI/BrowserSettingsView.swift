@@ -24,7 +24,9 @@ struct BrowserSettingsView: View {
                         }
                     }
                 }
-                Toggle("Monitor media in all tabs (not only the active tab)", isOn: $model.settings.rules.monitorMultipleTabs)
+            }
+            Section("Detection") {
+                Toggle("Monitor media in all tabs, not only the active tab", isOn: $model.settings.rules.monitorMultipleTabs)
                 Toggle("Count muted media as playing", isOn: $model.settings.rules.monitorMutedMedia)
             }
 
@@ -49,7 +51,7 @@ struct BrowserSettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
-            Section("Install the extension") {
+            Section("Extension Setup") {
                 Text("Native messaging is configured for: \(model.configuredBrowsers.isEmpty ? "no browsers found" : model.configuredBrowsers.map(\.displayName).joined(separator: ", ")).")
                     .font(.caption)
                 Text("Chrome, Brave, Edge, Opera, Vivaldi: open the extensions page, turn on Developer mode, choose “Load unpacked” and select the “chromium” folder.")
@@ -89,14 +91,14 @@ struct BrowserSettingsView: View {
     }
 }
 
-struct AdvancedSettingsView: View {
+struct DiagnosticsView: View {
     @Environment(AppModel.self) private var model
     @State private var entries: [EventLog.Entry] = []
     @State private var confirmReset = false
 
     var body: some View {
         Form {
-            Section("Crash protection") {
+            Section("Crash Protection") {
                 LabeledContent("Watchdog", value: model.watchdog.label)
                 Text("If VC Audio Guard quits unexpectedly while your microphone is muted, the watchdog restores it. If both the app and the watchdog stop, it can't be restored until one of them runs again.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -107,7 +109,19 @@ struct AdvancedSettingsView: View {
                     }
                 }
             }
-            Section("Diagnostics") {
+            Section {
+                LabeledContent("Version", value: model.versionString)
+                LabeledContent("Microphone state", value: model.engine.microphone.state.title)
+                LabeledContent("Stale mutes repaired this session", value: "\(model.staleRepairs)")
+                HStack {
+                    Button("Copy Diagnostic Report") { model.copyDiagnosticReport() }
+                    Button("Open Logs Folder") { NSWorkspace.shared.open(EventLog.logsDirectory) }
+                }
+            } footer: {
+                Text("The report lists versions, microphones, their controls and recent events. It contains no audio. Nothing is sent anywhere; paste it where you choose.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section("Input Devices") {
                 ForEach(model.inventory) { device in
                     DisclosureGroup("\(device.name) — \(device.capability.rawValue)") {
                         VStack(alignment: .leading, spacing: 2) {
@@ -122,7 +136,7 @@ struct AdvancedSettingsView: View {
                 }
                 Button("Refresh Devices") { Task { await model.refreshInventory() } }
             }
-            Section("Event log") {
+            Section("Event Log") {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(entries.reversed()) { entry in
@@ -134,10 +148,7 @@ struct AdvancedSettingsView: View {
                     }
                 }
                 .frame(height: 180)
-                HStack {
-                    Button("Refresh") { entries = model.log.recent }
-                    Button("Open Logs Folder") { NSWorkspace.shared.open(EventLog.logsDirectory) }
-                }
+                Button("Refresh") { entries = model.log.recent }
             }
             Section {
                 Button("Reset All Settings…", role: .destructive) { confirmReset = true }
@@ -148,6 +159,7 @@ struct AdvancedSettingsView: View {
             entries = model.log.recent
             model.refreshWatchdogStatus()
             await model.refreshInventory()
+            await model.refreshRepairs()
         }
         .confirmationDialog("Reset all settings to their defaults?", isPresented: $confirmReset) {
             Button("Reset", role: .destructive) { model.resetSettings() }

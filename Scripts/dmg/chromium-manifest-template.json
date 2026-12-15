@@ -1,0 +1,9 @@
+{
+  "allowed_origins" : [
+    "chrome-extension://pdomcafjepddgnoekidepigffkmckajm/"
+  ],
+  "description" : "VC Audio Guard media bridge",
+  "name" : "app.vcaudioguard.host",
+  "path" : "APP_PATH/Contents/MacOS/vcag-nmhost",
+  "type" : "stdio"
+}

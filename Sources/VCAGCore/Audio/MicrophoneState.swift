@@ -171,6 +171,8 @@ public struct MicrophoneStatus: Sendable, Equatable {
     /// UIDs still owed a restore while disconnected.
     public var pendingReconnectUIDs: [String]
     public var warnings: [String]
+    /// One-off informational events from this update (e.g. a repaired stale mute).
+    public var notices: [String] = []
     public var updatedAt: Date
 
     public init(state: MicrophoneState, wantsMute: Bool, selection: MicrophoneSelection, devices: [DeviceStatus],

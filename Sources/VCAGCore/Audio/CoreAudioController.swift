@@ -148,6 +148,15 @@ public struct CoreAudioController: AudioHardware {
         _ = AudioObjectRemovePropertyListenerBlock(token.object, &address, token.queue, token.block)
     }
 
+    public func processInputStates() -> [ProcessInputState]? {
+        guard let processes = objectList(Self.system, kAudioHardwarePropertyProcessObjectList) else { return nil }
+        return processes.compactMap { process in
+            guard let pid = scalar(process, kAudioProcessPropertyPID, as: pid_t.self) else { return nil }
+            let running = (scalar(process, kAudioProcessPropertyIsRunningInput, as: UInt32.self) ?? 0) != 0
+            return ProcessInputState(object: process, pid: pid, runningInput: running)
+        }
+    }
+
     // MARK: Diagnostics
 
     /// Processes currently capturing from any input (macOS 14+ process objects).

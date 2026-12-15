@@ -30,6 +30,21 @@ public protocol AudioHardware: Sendable {
     func addListener(_ property: ObservedProperty, on object: AudioObjectID, queue: DispatchQueue,
                      handler: @escaping @Sendable () -> Void) -> ListenerToken?
     func removeListener(_ token: ListenerToken)
+
+    /// Every Core Audio process object with its PID and whether it is capturing input
+    /// (macOS 14+). Metadata only; never touches audio. `nil` if unavailable.
+    func processInputStates() -> [ProcessInputState]?
+}
+
+/// Whether one process is currently running audio input.
+public struct ProcessInputState: Sendable, Hashable {
+    public let object: AudioObjectID
+    public let pid: pid_t
+    public let runningInput: Bool
+
+    public init(object: AudioObjectID, pid: pid_t, runningInput: Bool) {
+        self.object = object; self.pid = pid; self.runningInput = runningInput
+    }
 }
 
 /// Properties VC Audio Guard listens to.
@@ -42,6 +57,10 @@ public enum ObservedProperty: Hashable, Sendable {
     case deviceAlive
     /// On a device: one input control.
     case control(ControlAddress)
+    /// On the system object: the list of audio process objects.
+    case processList
+    /// On a process object: whether it is running input.
+    case processRunningInput
 
     public var propertyAddress: AudioObjectPropertyAddress {
         switch self {
@@ -56,6 +75,12 @@ public enum ObservedProperty: Hashable, Sendable {
                                        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         case .control(let address):
             address.propertyAddress
+        case .processList:
+            AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
+                                       mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        case .processRunningInput:
+            AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyIsRunningInput,
+                                       mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         }
     }
 }
