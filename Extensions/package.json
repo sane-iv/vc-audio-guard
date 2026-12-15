@@ -1,0 +1,13 @@
+{
+  "name": "vc-audio-guard-extensions",
+  "private": true,
+  "version": "1.0.0",
+  "description": "VC Audio Guard browser extensions (Chromium, Firefox, Safari) built from one TypeScript codebase.",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

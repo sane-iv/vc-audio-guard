@@ -1,0 +1,37 @@
+VC Audio Guard — installation
+==============================
+
+1. Drag "VC Audio Guard" onto the Applications folder.
+
+2. Open it from Applications. This build is not notarised, so the first time,
+   macOS may say it can't verify the developer: right-click the app, choose
+   Open, then Open again (or System Settings › Privacy & Security › Open Anyway).
+
+3. A microphone icon appears in the menu bar. VC Audio Guard has no Dock icon.
+   Click the icon to mute or unmute; the default shortcut is Control-Option-M.
+
+4. Crash protection: macOS may show "Background item added". Leave it on: it is
+   the watchdog that unmutes your microphone if the app ever crashes.
+
+5. Browser extension, so media playback mutes you automatically:
+   • Chrome, Brave, Edge, Opera, Vivaldi: open the browser's extensions page
+     (for example chrome://extensions), turn on Developer mode, click
+     "Load unpacked" and select:
+       ~/Library/Application Support/VCAudioGuard/Extensions/chromium
+     (VC Audio Guard › Settings › Browser › Show Extensions Folder opens it.)
+   • Firefox: about:debugging › This Firefox › Load Temporary Add-on… and pick
+     manifest.json in the "firefox" folder. Firefox removes temporary add-ons
+     when it quits; permanent installation needs a Mozilla-signed build.
+   • Safari: Safari › Settings › Advanced › "Show features for web developers",
+     then Develop › Allow Unsigned Extensions, then Safari › Settings ›
+     Extensions › enable "VC Audio Guard" and allow it on all websites.
+     Safari forgets "Allow Unsigned Extensions" each time it quits.
+
+Notes
+• Everything runs locally: no network, analytics or audio recording.
+• The mute uses your microphone's own mute switch and input level. Some
+  microphones (often Bluetooth headsets) expose no controls; VC Audio Guard
+  shows a yellow warning instead of claiming they are muted.
+• To uninstall: quit the app, remove it from Applications, remove the
+  "VC Audio Guard" background item in System Settings › General › Login Items,
+  and remove the browser extension.

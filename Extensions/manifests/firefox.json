@@ -1,0 +1,14 @@
+{
+  "manifest_version": 2,
+  "name": "VC Audio Guard",
+  "version": "__VERSION__",
+  "description": "Tells the VC Audio Guard Mac app when media is playing so it can mute your microphone. Reports playback state only.",
+  "browser_specific_settings": { "gecko": { "id": "vcag@vcaudioguard.app", "strict_min_version": "115.0" } },
+  "permissions": ["nativeMessaging", "<all_urls>"],
+  "background": { "scripts": ["js/background.js"] },
+  "content_scripts": [
+    { "matches": ["<all_urls>"], "js": ["js/content.js"], "all_frames": true, "match_about_blank": true, "run_at": "document_start" }
+  ],
+  "browser_action": { "default_title": "VC Audio Guard", "default_icon": { "16": "icons/icon16.png", "32": "icons/icon32.png" } },
+  "icons": { "48": "icons/icon48.png", "128": "icons/icon128.png" }
+}
