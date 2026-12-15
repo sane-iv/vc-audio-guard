@@ -292,6 +292,7 @@ final class MuteOperationsTests: XCTestCase {
             func addListener(_ p: ObservedProperty, on o: AudioObjectID, queue: DispatchQueue,
                              handler: @escaping @Sendable () -> Void) -> ListenerToken? { nil }
             func removeListener(_ t: ListenerToken) {}
+            func processInputStates() -> [ProcessInputState]? { inner.processInputStates() }
         }
         hal.add(10, .builtIn(), isDefault: true)
         let spy = SpyHAL(hal, store)

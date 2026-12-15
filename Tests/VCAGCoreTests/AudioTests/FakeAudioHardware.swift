@@ -32,6 +32,8 @@ final class FakeAudioHardware: AudioHardware, @unchecked Sendable {
     private var devices: [AudioDeviceID: Device] = [:]
     private var order: [AudioDeviceID] = []
     var defaultInput: AudioDeviceID?
+    /// Simulated Core Audio process objects: object ID → (pid, running input).
+    var processes: [AudioObjectID: (pid: pid_t, running: Bool)] = [:]
     var deviceListReadable = true
     private(set) var writeLog: [(AudioDeviceID, ControlAddress, Double)] = []
     private var listeners: [ObjectIdentifier: (AudioObjectID, ObservedProperty, @Sendable () -> Void)] = [:]
@@ -69,6 +71,14 @@ final class FakeAudioHardware: AudioHardware, @unchecked Sendable {
     func clearWriteLog() { lock.withLock { writeLog.removeAll() } }
 
     // MARK: AudioHardware
+
+    func processInputStates() -> [ProcessInputState]? {
+        lock.withLock { processes.map { ProcessInputState(object: $0.key, pid: $0.value.pid, runningInput: $0.value.running) } }
+    }
+
+    func setProcess(_ object: AudioObjectID, pid: pid_t, running: Bool) {
+        lock.withLock { processes[object] = (pid, running) }
+    }
 
     func deviceIDs() -> [AudioDeviceID]? { lock.withLock { deviceListReadable ? order : nil } }
     func defaultInputDevice() -> AudioDeviceID? { lock.withLock { defaultInput } }

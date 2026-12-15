@@ -159,6 +159,38 @@ A state machine over `(sources: Set<MediaSourceID>, override: Override?, automat
 
 `vcagctl app toggle|mute|unmute|resume|status|quit` sends `HOST_CONTROL` over the same-user socket, for scripts, Stream Deck and testing. Native hosts and the Safari handler drop any extension frame whose type starts with `HOST_`, so web pages can't reach this channel. Any same-user process could already change the microphone directly through Core Audio, so this adds no new capability.
 
+### 4.7 Voice-processing write-back (1.1.0)
+
+**Symptom reported:** after unmuting, nobody could hear the user although VC Audio Guard and Discord both showed the microphone live; nudging the input slider in System Settings fixed it.
+
+**Reproduced (2026-12-15)** with `vcagctl voice-test --scenario stale --in-process` against the running 1.0.0 app, on the built-in microphone:
+
+| t | event | `muteSwitch` | level |
+|---|---|---|---|
+| 0.03 s | app mutes | 1 | 0 |
+| 1.5 s | a voice-processing session (`AVAudioEngine` with `setVoiceProcessingEnabled(true)`) starts; the HAL device list grows 2 → 4 (private aggregates) | 1 | 0 |
+| 5.19 s | app unmutes | **0** | 0.5074 |
+| 6.67 s | the session stops | **1** | 0.5074 |
+| 6.89 s | its aggregate devices disappear (4 → 3 → 2) | 1 | 0.5074 |
+
+A separate process then captured **digital silence**; clearing the switch brought the signal back (−38 dBFS). Repeated 3 of 3 times. The level stays normal, so the input looks healthy while the device streams zeros, which matches the report. Sessions that start *before* the mute snapshot "open" and are harmless (`--scenario inside`, 1 of 1). Discord restarting its capture on device changes did **not** cause a write-back (`--scenario restart`). Vorssaint issue #1568 describes the same voice-processing behaviour, plus a separate Vorssaint bug (an empty restore list treated as "nothing to restore"); VC Audio Guard never claims a restore it did not perform, because state is always re-read from the device.
+
+**Which signal the app can see.** The session's aggregate devices are *private* to the process that created them: the probe (same process) saw the device list grow 2 → 4, but an observer in another process saw 2 throughout. The first 1.1.0 build keyed on device IDs, passed its unit tests and **failed on hardware**. Observed from another process, the session's process starts input (`kAudioProcessPropertyIsRunningInput`) while the mute is held and stops input **in the same 10 ms sample** as the mute is written back.
+
+**Fix** (`MicrophoneManager`, "voice-processing guard"):
+- Process objects' running-input state is followed with listeners (`kAudioHardwarePropertyProcessObjectList`, `kAudioProcessPropertyIsRunningInput`).
+- When a mute is first wanted, the processes already capturing are the baseline (Discord, Siri's always-on listener). A process outside the baseline that starts input while the mute is held is a *session*.
+- On restore, the controls written back are *guarded* while any session is still capturing.
+- A guarded control that returns to the mute target is restored again only if a session process stops input within ±0.25 s of the change. Otherwise the mute is treated as deliberate and kept. Guards end 10 s after the last session stops.
+- A first, wider window (−0.3/+0.5 s, baseline included) produced **one false repair** on hardware: Vorssaint, which opens input whenever another app does, stopped near a deliberate mute. The window and the baseline exclusion above remove that case in the re-test (§7.1).
+- Separately, an explicit **manual** unmute opens a mute switch that VC Audio Guard holds no record for; automatic unmutes never do.
+
+Unit tests: `VoiceSessionGuardTests`. Hardware result: §7.1.
+
+### 4.8 Menu-bar interaction (1.1.0)
+
+`MenuBarExtra` cannot act on a left-click and show a menu on a right-click, so the app uses an AppKit `NSStatusItem` (`StatusItemController`). The button sends its action on `leftMouseUp` and `rightMouseUp`; a right-click or Control-click attaches the `NSMenu` for that click only (`item.menu = menu; button.performClick`) and `menuDidClose` detaches it, so a left-click always reaches the toggle. Keyboard and VoiceOver activation (`performClick` without a mouse event) toggle; an accessibility custom action "Show Menu" opens the menu. The icon is redrawn through Observation from `AutomationEngine.microphone`, which `MicrophoneManager` publishes only after re-reading the device; the requested state never drives the icon. The app entry point is AppKit (`NSApplication`); SwiftUI views are hosted in one `NSWindow` (Overview, settings panes, Diagnostics). `vcagctl app click` runs the same left-click code path and `vcagctl app menu` lists the right-click menu, for testing without Accessibility permission.
+
 ## 5. Limitations and risks
 
 1. **These are not privacy locks.** They are driver-level controls. A driver can accept a write and ignore it. Voice-processing capture paths, and per Vorssaint's notes Siri, may bypass the device gain. Mitigation: read-back verification plus the capture test (§6) for each device class. The UI says "muted (verified controls)" and never "guaranteed".
@@ -177,6 +209,8 @@ A state machine over `(sources: Set<MediaSourceID>, override: Override?, automat
 14. **Safari:** the extension is embedded in the app, but this is an ad-hoc build, so the user must enable Develop › Allow Unsigned Extensions each Safari session. Safari has no stdio native messaging, so the extension polls through the app-extension handler every 5 s. Commands such as PAUSE_ALL therefore reach Safari on its next poll, up to 5 s later.
 15. **Shadow-DOM media without a `play()` call** (pure `autoplay` inside a closed shadow root) isn't seen. Chromium's page-world hook catches `play()` calls on detached and shadow-DOM media. Firefox and Safari see light-DOM media only.
 16. **Distribution:** the app is ad-hoc signed and not notarised. Gatekeeper asks the user to approve it on first launch (right-click › Open). A Developer ID signature and notarisation are needed for wider distribution.
+17. **Voice-session guard scope:** the repair needs the app running. If the app quits while a session that began during a mute is still open, that session can still write the mute back when it ends (a click on the icon after relaunch opens it). A deliberate mute within ±0.25 s of such a session's process stopping input could be undone. Apps already capturing when the mute began are not guarded, so if one of them uses voice processing and restarts its capture during the mute, its later write-back is not repaired (the icon turns yellow; a click opens it). Siri requests handled inside the always-capturing Siri listener process may fall in that category; a real Siri request was not tested.
+18. **Physical clicks** on the status item were not tested by script (no Accessibility permission on the test Mac); `vcagctl app click` exercises the same handler.
 
 ## 6. Verification strategy
 
@@ -188,7 +222,7 @@ A state machine over `(sources: Set<MediaSourceID>, override: Override?, automat
 
 MacBook Pro (Apple Silicon), macOS 27.2.1, built-in microphone (switch + level controls). Discord was capturing from the mic during the tests, so no audible test tones were played.
 
-### Automated tests: `swift test`: 92 tests, 0 failures
+### Automated tests (1.0.0): `swift test`: 92 tests, 0 failures
 Audio (mute/restore, pre-muted devices, refused, ignored and rebounding drivers, write-ahead, disconnect/reconnect, device swap), manager (selection modes, external changes, fight limiter, listener echo, default-device change), state machine (every rule in the spec table, debounce, delays, overrides), protocol validation and framing, playback monitor and site rules, the real Unix-socket bridge, the real `vcag-nmhost` binary (it rejects forged `HOST_HELLO`, and closing the browser ends the session), and recovery.
 
 ### Hardware and end-to-end
@@ -216,6 +250,40 @@ Audio (mute/restore, pre-muted devices, refused, ignored and rebounding drivers,
 - Firefox: not installed. Safari: the extension builds and registers, but needs Allow Unsigned Extensions, which can't be enabled from a script.
 - The global hotkey (the keystroke injection was blocked by a permission prompt; the same code path was tested through `vcagctl app toggle`), notifications, and launch at login.
 - The settings window was checked visually through rendered snapshots, not by clicking through it.
+
+## 7.1 Verification record 1.1.0 (this Mac, 2026-12-15)
+
+macOS 27.2.1 (26B131), MacBook Pro (Mac16,8), built-in microphone. Discord, Siri's listener (`corespeechd`) and Vorssaint were capturing throughout. "Signal" means a separate process recorded non-silent input with `vcagctl level` (nothing stored).
+
+### Automated
+`swift test`: 99 tests, 0 failures. The real native-host bridge test skips while the app owns the socket, so it was also run with the app quit: passed. TypeScript typecheck clean. Release build with `-warnings-as-errors`: clean.
+
+### Hardware, installed app (`/Applications`, installed from the DMG)
+
+| Check | Result |
+|---|---|
+| Voice session starts during mute, ends after unmute (1.0.0) | **reproduced 3/3: digital silence**, switch 1, level normal |
+| Same with 1.1.0 (final build) | **repaired 3/3**, signal after each; logged as a repaired write-back |
+| Deliberate mute right after such a session (guard armed), final build | **kept 3/3** (an earlier build undid it once; see §4.7) |
+| Session started before the mute (control) | signal, nothing to repair |
+| Left-click code path (`vcagctl app click`) mute / unmute | muted verified (switch 1, level 0) → **digital silence**; unmuted → level 0.5074, switch 0 → signal |
+| Right-click menu contents (`vcagctl app menu`) | status, input, Mute, Automatic Muting ✓, Resume, Playing Media, Microphone submenu, Open, Settings…, Diagnostics…, Quit |
+| 10 rapid mute/unmute cycles | exact restore (0.5074 / switch 0), no records left |
+| Mute switch set by another process, then one click | yellow ("muted outside VC Audio Guard"), click opened it → signal |
+| Quit while muted | restored before exit → signal |
+| `kill -9` app while muted | watchdog restored in 0.26, 0.26, 0.39 s; no records left; signal |
+| Automation through the real `vcag-nmhost` (simulated extension) | muted after the debounce (active at 150 ms, muted at 650 ms), 2nd tab held it, unmuted after the delay (muted at 250 ms, active at 850 ms) |
+| Real Brave after the update | reconnected to the new app automatically |
+| Update over 1.0.0 | settings byte-identical; extension copies refreshed |
+| **Watchdog after in-place update** | **failed first** (launchd `EX_CONFIG`, "needs LWCR update": the registration pinned the old ad-hoc signature). Fixed by re-registering whenever the build identity changes, plus a once-a-minute health check; then respawned after `kickstart -k` |
+| DMG | mounts, layout file and background present, app signature valid, arm64, version 1.1.0 (2) |
+
+### Not verified
+- **A physical click** on the menu-bar icon, and the icon's appearance in the real menu bar: Accessibility and Screen Recording are not granted to the test shell, so `vcagctl app click` and `app menu` exercised the same handlers. The DMG window layout was not viewed on screen.
+- **A real Siri request** (it would listen and speak during a live call). The same mechanism was reproduced with an `AVAudioEngine` voice-processing session. Siri's always-on listener ran throughout.
+- **Discord's own input meter**: only that Discord kept capturing, and that a separate recorder got signal.
+- Device switching, unplugging and reconnecting: one input device was available. Unit tests only.
+- Other browsers, hotkey keystroke, notifications, launch at login (as in §7).
 
 ## 8. Milestones (all implemented)
 

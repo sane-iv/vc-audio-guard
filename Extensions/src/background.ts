@@ -110,12 +110,23 @@
 
   // MARK: Reports from pages
 
+  function originOf(raw: unknown): string {
+    if (typeof raw !== "string" || raw.length > 4096) return "";
+    try {
+      const parsed = new URL(raw);
+      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.origin : "";
+    } catch {
+      return "";
+    }
+  }
+
   api.runtime.onMessage.addListener((msg: ContentMediaMessage, sender: any) => {
     if (!msg || msg.kind !== "vcag-media" || !sender?.tab || typeof sender.tab.id !== "number") return undefined;
     if (typeof msg.mediaId !== "string" || msg.mediaId.length > 64) return undefined;
     const tabId: number = sender.tab.id;
     const frameId: number = typeof sender.frameId === "number" ? sender.frameId : 0;
-    const url = typeof msg.url === "string" ? msg.url.slice(0, 2048) : "";
+    // Only the origin (scheme + host) ever leaves the extension, never the path or query.
+    const url = originOf(msg.url);
     if (sender.tab.active) activeTabs.add(tabId);
     const k = key(tabId, frameId, msg.mediaId);
     const wasPlaying = playing.has(k);

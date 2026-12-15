@@ -64,6 +64,17 @@ final class AppModel {
             Task {
                 watchdog = await HelperInstaller.verifyWatchdog(log: log)
                 log.log(.recovery, "Watchdog: \(watchdog.label)")
+                // Keep checking: registration alone doesn't prove launchd can respawn it.
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(60))
+                    guard !HelperInstaller.isWatchdogProcessRunning() else {
+                        if watchdog != .running { watchdog = .running }
+                        continue
+                    }
+                    log.log(.recovery, "Watchdog is not running; repairing")
+                    watchdog = await HelperInstaller.verifyWatchdog(log: log)
+                    log.log(.recovery, "Watchdog: \(watchdog.label)")
+                }
             }
         } else {
             log.log(.app, "Not running from an app bundle; helpers not installed")

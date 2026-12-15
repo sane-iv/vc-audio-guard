@@ -38,22 +38,28 @@ public actor MicrophoneManager {
     private var notices: [String] = []
 
     // Voice-processing guard. Siri, Safari/WebKit, FaceTime and other voice-processing
-    // clients create a private aggregate device when their session starts and, when it
-    // ends, write back the input mute they found at the start. A session that began while
-    // VC Audio Guard held the mute therefore puts the mute back *after* the restore, with
-    // no record left to undo it (reproduced with `vcagctl voice-test --in-process`).
-    // While such a session is alive, restored controls stay guarded; a control that snaps
-    // back to the mute target as a session device disappears is restored again.
-    private var baselineDeviceIDs: Set<AudioDeviceID>?
-    private var sessionDeviceIDs: Set<AudioDeviceID> = []
+    // clients remember the input mute when their capture session starts and write it back
+    // when it ends. A session that began while VC Audio Guard held the mute therefore puts
+    // the mute back *after* the restore, with no record left to undo it (reproduced with
+    // `vcagctl voice-test --in-process`). Their aggregate devices are private to their own
+    // process, so the signal VC Audio Guard can see is the process starting and stopping
+    // input (`kAudioProcessPropertyIsRunningInput`): measured, the write-back lands in the
+    // same 10 ms as the session's process stops input.
+    private var inputRunning: [pid_t: Bool]?
+    private var sessionPIDs: Set<pid_t> = []
+    /// Processes already capturing when the mute began (Discord, Siri's listener). They restart
+    /// capture on device changes; counting them as sessions caused false repairs in testing.
+    private var holdingBaseline: Set<pid_t>?
     private var sessionEnds: [Date] = []
     private var guarded: [String: [ControlAddress: Double]] = [:]
     private var revertSeen: [String: Date] = [:]
+    private var processListeners: [AudioObjectID: ListenerToken] = [:]
     public private(set) var staleRepairs = 0
-    /// A revert counts as a session's write-back only when a session device disappears
-    /// between `revertLead` before and `revertLag` after it (measured: 0.22 s after).
-    public static let revertLead: TimeInterval = 0.3
-    public static let revertLag: TimeInterval = 0.8
+    /// A revert counts as a session's write-back only when a session process stops input
+    /// between `revertLead` before and `revertLag` after it (measured: same 10 ms sample).
+    /// Observed through coalesced listener callbacks, so allow one coalescing interval either side.
+    public static let revertLead: TimeInterval = 0.25
+    public static let revertLag: TimeInterval = 0.25
 
     /// External re-raises tolerated per window before reporting a conflict instead of fighting.
     public static let reapplyLimit = 5
@@ -83,7 +89,7 @@ public actor MicrophoneManager {
         guard !started else { return status }
         started = true
         let system = AudioObjectID(kAudioObjectSystemObject)
-        for property in [ObservedProperty.deviceList, .defaultInput] {
+        for property in [ObservedProperty.deviceList, .defaultInput, .processList] {
             if let token = hardware.addListener(property, on: system, queue: queue, handler: { [weak self] in
                 Task { await self?.scheduleReconcile() }
             }) {
@@ -101,6 +107,8 @@ public actor MicrophoneManager {
         systemListeners.removeAll()
         for entry in deviceListeners.values { entry.tokens.forEach(hardware.removeListener) }
         deviceListeners.removeAll()
+        for token in processListeners.values { hardware.removeListener(token) }
+        processListeners.removeAll()
         started = false
     }
 
@@ -244,7 +252,7 @@ public actor MicrophoneManager {
             for uid in owned {
                 let result = operations.restore(uid: uid, device: inventory.device(uid: uid))
                 lastRestore[uid] = result.outcome
-                if !sessionDeviceIDs.isEmpty && !result.restored.isEmpty {
+                if !sessionPIDs.isEmpty && !result.restored.isEmpty {
                     guarded[uid, default: [:]].merge(result.restored) { _, new in new }
                 }
             }
@@ -257,23 +265,46 @@ public actor MicrophoneManager {
     // MARK: Voice-processing guard
 
     private func trackVoiceSessions(owned: Set<String>, now: Date = Date()) {
-        guard let ids = hardware.deviceIDs().map(Set.init) else { return }
-        // The baseline is taken when a mute is first wanted, before any session can appear.
-        if !wantsMute && owned.isEmpty {
-            baselineDeviceIDs = nil
-        } else {
-            let baseline = baselineDeviceIDs ?? ids
-            baselineDeviceIDs = baseline
-            sessionDeviceIDs.formUnion(ids.subtracting(baseline))
+        guard let states = hardware.processInputStates() else { return }
+        syncProcessListeners(states)
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        var current: [pid_t: Bool] = [:]
+        for state in states where state.pid != ownPID { current[state.pid] = (current[state.pid] ?? false) || state.runningInput }
+        let holding = wantsMute || !owned.isEmpty
+        if holding, let previous = inputRunning {
+            let baseline = holdingBaseline ?? Set(previous.filter(\.value).keys)
+            holdingBaseline = baseline
+            // A process that starts input while the mute is held snapshots the muted switch.
+            for (pid, running) in current where running && previous[pid] != true && !baseline.contains(pid) {
+                sessionPIDs.insert(pid)
+            }
+        } else if !holding {
+            holdingBaseline = nil
         }
-        let ended = sessionDeviceIDs.subtracting(ids)
+        inputRunning = current
+        let ended = sessionPIDs.filter { current[$0] != true }
         if !ended.isEmpty {
-            sessionDeviceIDs.subtract(ended)
+            sessionPIDs.subtract(ended)
             sessionEnds.append(now)
         }
         sessionEnds.removeAll { now.timeIntervalSince($0) > 10 }
         // Nothing can write back once every session that saw the mute has ended.
-        if sessionDeviceIDs.isEmpty && sessionEnds.isEmpty && revertSeen.isEmpty { guarded.removeAll() }
+        if sessionPIDs.isEmpty && sessionEnds.isEmpty && revertSeen.isEmpty { guarded.removeAll() }
+    }
+
+    private func syncProcessListeners(_ states: [ProcessInputState]) {
+        let objects = Set(states.map(\.object))
+        for (object, token) in processListeners where !objects.contains(object) {
+            hardware.removeListener(token)
+            processListeners[object] = nil
+        }
+        for object in objects where processListeners[object] == nil {
+            if let token = hardware.addListener(.processRunningInput, on: object, queue: queue, handler: { [weak self] in
+                Task { await self?.scheduleReconcile() }
+            }) {
+                processListeners[object] = token
+            }
+        }
     }
 
     private func repairVoiceSessionReverts(inventory: DeviceDiscovery.Inventory, now: Date = Date()) {
